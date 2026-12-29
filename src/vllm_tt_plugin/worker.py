@@ -1063,8 +1063,29 @@ def open_mesh_device(
 
     device_params = device_params_from_tt_config(tt_config, trace_mode)
 
-    # Set fabric before opening the device
     num_devices_requested = mesh_grid[0] * mesh_grid[1]
+    if tt_config and "physical_device_ids" in tt_config:
+        # TTNN consumes these in logical mesh row-major order.
+        ids = tt_config["physical_device_ids"]
+        if (
+            not isinstance(ids, list)
+            or len(ids) != num_devices_requested
+            or any(type(device_id) is not int or device_id < 0 for device_id in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValueError(
+                f"tt.physical_device_ids must contain {num_devices_requested} "
+                f"distinct nonnegative integer IDs for mesh {mesh_grid}, got {ids!r}"
+            )
+        # A distributed mesh can also include devices owned by other ranks.
+        if not ttnn.using_distributed_env():
+            unavailable = set(ids).difference(ttnn.get_device_ids())
+            if unavailable:
+                raise ValueError(
+                    f"tt.physical_device_ids contains unavailable IDs: {sorted(unavailable)}"
+                )
+        device_params["physical_device_ids"] = ids
+
     set_fabric(tt_config, num_devices_requested, model_fabric_config)
 
     mesh_device = ttnn.open_mesh_device(
