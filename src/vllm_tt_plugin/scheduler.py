@@ -456,6 +456,7 @@ class TTScheduler(AsyncScheduler):
     waiting: RequestQueue
     running: list[Request]
     max_num_running_reqs: int
+    _suffix_probes: set[str] | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -975,6 +976,18 @@ class TTScheduler(AsyncScheduler):
             + num_new_local_computed_tokens
             + num_external_computed_tokens
         )
+        if (
+            self._suffix_probes is not None
+            and start + num_new_tokens < request.num_prompt_tokens
+        ):
+            # The waiting loop stops on a zero allocation, before it takes
+            # any blocks. Its first request may split at the zone boundary,
+            # but spare budget after a split must not displace its state.
+            if self.running:
+                return 0
+            self.max_num_running_reqs = 1
+            if hasattr(self, "max_num_active_reqs"):
+                self.max_num_active_reqs = 1
         return self._align_prefill_chunk_end(request, start, num_new_tokens)
 
     def _align_prefill_chunk_end(
@@ -1545,6 +1558,48 @@ class TTScheduler(AsyncScheduler):
         self._step_unit_stats["max_tokens"] = max(self._step_unit_stats["max_tokens"], int(result.total_num_scheduled_tokens))
         return result
 
+    def _offer_complete_suffixes(
+        self, partials: list[Request], held: list[Request], admit: int
+    ) -> None:
+        """Let the waiting loop see more than one potentially cached prompt.
+
+        Before lookup, a long prompt consumes the only partial slot even
+        when its uncached suffix will finish in this pass. The first request
+        can still split. Subsequent requests must fit after actual lookup.
+        """
+        if (
+            partials
+            or admit < 2
+            or not held
+            or len(self.waiting) != 1
+            or self.policy != SchedulingPolicy.FCFS
+            or self._step_pick != "fifo"
+            or self._max_partial_prefills != 1
+            or self._prefix_hit_policy != "model"
+            or self._prefill_chunk_alignment <= 1
+            or self._prefill_row_aware
+            or self._prebind_on
+            or self.connector is not None
+            or getattr(self, "skipped_waiting", None)
+            or getattr(self, "kv_holding_waiting", None)
+            or not self.scheduler_config.enable_chunked_prefill
+        ):
+            return
+        threshold = self.scheduler_config.long_prefill_token_threshold
+        if 0 < threshold < self._step_tokens:
+            return
+        head = self.waiting.peek_request()
+        additional = held[: admit - 1]
+        if head.num_tokens <= self._step_tokens or any(
+            r.num_computed_tokens or r.mm_features or r.num_output_tokens
+            for r in (head, *additional)
+        ):
+            return
+        for request in additional:
+            self.waiting.add_request(request)
+        del held[: len(additional)]
+        self._suffix_probes = set()
+
     def _schedule_prefill_pass(
         self, pure_decodes: list[Request], partial_prefills: list[Request], chosen: list[Request], admit: int, step_unit: bool
     ) -> SchedulerOutput:
@@ -1581,10 +1636,17 @@ class TTScheduler(AsyncScheduler):
         held_home: list = []
         try:
             held_back = self._hold_back_partial_prefills(list(chosen))
+            if step_unit:
+                self._offer_complete_suffixes(partial_prefills, held_back, admit)
             held_home = self._hold_for_home_row() if (admit or not step_unit) else []
             self._match_waiting_to_free_rows()
             result = super().schedule()
+            if self._suffix_probes:
+                self._suffix_probes.difference_update(result.num_scheduled_tokens)
         finally:
+            if self._suffix_probes:
+                cancel_model_hit(self._suffix_probes)
+            self._suffix_probes = None
             if held_home:  # (back in front of what is left of the queue, in their FIFO order)
                 self.waiting.prepend_requests(reversed(held_home))  # (extendleft reverses)
             if saved_budget is not None:
@@ -1891,6 +1953,10 @@ class TTScheduler(AsyncScheduler):
                 hit = hit // align * align
             else:
                 cancel_model_hit(request.request_id)  # (a reservation of an earlier step that vLLM's own hit no longer backs)
+            # Decodes are hidden. A running request here was admitted in
+            # this pass. Release any subsequent unused reservation on exit.
+            if hit and self._suffix_probes is not None and self.running:
+                self._suffix_probes.add(request.request_id)
             if hit == num_local:
                 return blocks, num_local, boundary, diverged
             if hit:
